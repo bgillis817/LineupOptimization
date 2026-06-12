@@ -1,72 +1,85 @@
-install.packages(c("googledrive", "xgboost", "caret", "readr", "dplyr"))
-
 library(dplyr)
 library(caret)
 library(xgboost)
 library(readr)
 library(googledrive)
+library(zoo)
 
 WOBA_WEIGHTS <- c(single = 0.888, double = 1.271, triple = 1.616,
                   home_run = 2.101, out = 0.000)
+
+ROLLING_WINDOW_PA <- 15
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────────────────────────────────────
 
-DRIVE_FOLDER_ID <- "1haJdctNyLTx81GXlvCdBRDSWKrDAlKAw"  
+DRIVE_FOLDER_ID <- "1haJdctNyLTx81GXlvCdBRDSWKrDAlKAw"
+CURRENT_SEASON  <- "2026"   # scored but not used for training
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LOAD FROM GOOGLE DRIVE
+# PHASE 1: LOAD FROM GOOGLE DRIVE
 # ─────────────────────────────────────────────────────────────────────────────
 
-options(gargle_oauth_cache = ".secrets")
-drive_auth(cache = ".secrets", email = TRUE)
-
-csv_files <- drive_ls(as_id(DRIVE_FOLDER_ID), pattern = "\\.csv$")
-cat(sprintf("Found %d CSV files in Drive folder\n", nrow(csv_files)))
+drive_auth()
 
 ESSENTIAL_COLS <- c(
   "Batter", "BatterTeam", "BatterSide", "Date",
   "Inning", "PAofInning", "TaggedPitchType",
   "PitchCall", "PlayResult", "KorBB",
-  "ExitSpeed", "Angle", "Bearing"
+  "ExitSpeed", "Angle", "Bearing",
+  "Pitcher", "PitcherTeam", "PitcherThrows",
+  "RelSpeed", "SpinRate", "InducedVertBreak", "HorzBreak",
+  "PlateLocHeight", "PlateLocSide", "Balls", "Strikes"
 )
 
-combined <- list()
+csv_files <- drive_ls(as_id(DRIVE_FOLDER_ID), pattern = "\\.csv$")
+cat(sprintf("Found %d CSV files\n", nrow(csv_files)))
 
+combined <- list()
 for (i in seq_len(nrow(csv_files))) {
   fname <- csv_files$name[i]
-  cat(sprintf("  Processing: %s\n", fname))
+  cat(sprintf("  Loading: %s\n", fname))
   tryCatch({
     tmp <- tempfile(fileext = ".csv")
     drive_download(as_id(csv_files$id[i]), path = tmp, overwrite = TRUE, verbose = FALSE)
     df_raw <- read_csv(tmp, show_col_types = FALSE)
     unlink(tmp)
-
     keep <- intersect(ESSENTIAL_COLS, names(df_raw))
-    combined[[i]] <- df_raw %>% select(all_of(keep))
-    cat(sprintf("    %d rows\n", nrow(combined[[i]])))
+    df_raw <- df_raw %>% select(all_of(keep))
+    # tag season from filename — assumes filenames contain year e.g. "2025_game1.csv"
+    df_raw$Season <- as.character(
+      regmatches(fname, regexpr("20[0-9]{2}", fname))
+    )
+    if (length(df_raw$Season) == 0) df_raw$Season <- "unknown"
+    combined[[i]] <- df_raw
+    cat(sprintf("    %d rows | season: %s\n", nrow(df_raw), df_raw$Season[1]))
   }, error = function(e) cat(sprintf("    ERROR: %s\n", e$message)))
 }
 
-df <- bind_rows(combined)
-cat(sprintf("\nTotal rows loaded: %d\n", nrow(df)))
+df_all <- bind_rows(combined)
+cat(sprintf("\nTotal rows: %d\n", nrow(df_all)))
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PREP
+# PHASE 2: CLEAN
 # ─────────────────────────────────────────────────────────────────────────────
 
-df <- df %>%
+df_all <- df_all %>%
   mutate(
     Bearing = ifelse(is.na(Bearing), 0, Bearing),
+    Date    = as.Date(Date, format = "%m/%d/%Y"),
+    TaggedPitchType = case_when(
+      is.na(TaggedPitchType) | TaggedPitchType %in% c("Undefined", "Other", "") ~ "Other",
+      TRUE ~ TaggedPitchType
+    ),
     outcome_clean = case_when(
-      PlayResult == "Single"                                         ~ "single",
-      PlayResult == "Double"                                         ~ "double",
-      PlayResult == "Triple"                                         ~ "triple",
-      PlayResult %in% c("HomeRun", "Home Run")                      ~ "home_run",
+      PlayResult == "Single"                                        ~ "single",
+      PlayResult == "Double"                                        ~ "double",
+      PlayResult == "Triple"                                        ~ "triple",
+      PlayResult %in% c("HomeRun", "Home Run")                     ~ "home_run",
       PlayResult %in% c("Out", "FieldersChoice", "Error",
-                        "Sacrifice")                                ~ "out",
-      TRUE                                                           ~ NA_character_
+                        "Sacrifice")                               ~ "out",
+      TRUE                                                          ~ NA_character_
     )
   ) %>%
   filter(
@@ -75,11 +88,16 @@ df <- df %>%
     !is.na(Angle),     Angle >= -90,    Angle <= 90
   )
 
-cat(sprintf("BIP ready for modeling: %d\n", nrow(df)))
-print(table(df$outcome_clean))
+# Split train (all seasons except current) vs score (current season only)
+train_df <- df_all %>% filter(Season != CURRENT_SEASON)
+score_df  <- df_all %>% filter(Season == CURRENT_SEASON)
+
+cat(sprintf("\nTrain BIP (%s): %d\n", paste(unique(train_df$Season), collapse="/"), nrow(train_df)))
+cat(sprintf("Score BIP (%s): %d\n",  CURRENT_SEASON, nrow(score_df)))
+print(table(train_df$outcome_clean))
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FEATURE ENGINEERING
+# PHASE 3: FEATURE ENGINEERING
 # ─────────────────────────────────────────────────────────────────────────────
 
 engineer_features <- function(df) {
@@ -97,14 +115,10 @@ engineer_features <- function(df) {
       la_4 = pmin(la^4, 1e8), la_5 = pmin(la^5, 1e10), la_6 = pmin(la^6, 1e12)
     ),
     data.frame(
-      ev_la       = ev * la,
-      ev_2_la     = ev^2 * la,
-      ev_la_2     = ev * la^2,
-      ev_la_3     = ev * la^3,
-      ev_2_la_2   = ev^2 * la^2,
-      ev_2_la_3   = ev^2 * la^3,
-      ev_3_la     = ev^3 * la,
-      ev_3_la_2   = ev^3 * la^2,
+      ev_la       = ev * la,       ev_2_la   = ev^2 * la,
+      ev_la_2     = ev * la^2,     ev_la_3   = ev * la^3,
+      ev_2_la_2   = ev^2 * la^2,   ev_2_la_3 = ev^2 * la^3,
+      ev_3_la     = ev^3 * la,     ev_3_la_2 = ev^3 * la^2,
       ev_4_la     = pmin(ev^4 * la,   1e10),
       ev_4_la_2   = pmin(ev^4 * la^2, 1e12),
       ev_5_la     = pmin(ev^5 * la,   1e12),
@@ -115,28 +129,17 @@ engineer_features <- function(df) {
       la_exp_ev   = la * exp(pmin(ev / 100, 3))
     ),
     data.frame(
-      bearing       = bearing,
-      bearing_2     = bearing^2,
-      bearing_3     = bearing^3,
-      bearing_4     = bearing^4,
-      bearing_abs   = abs(bearing),
-      bearing_abs_2 = abs(bearing)^2,
-      bearing_abs_3 = abs(bearing)^3,
-      bearing_ev    = abs(bearing) * ev,
-      bearing_2_ev  = bearing^2 * ev,
-      bearing_ev_2  = abs(bearing) * ev^2,
-      bearing_3_ev  = abs(bearing)^3 * ev,
-      bearing_ev_3  = abs(bearing) * ev^3,
-      bearing_la    = abs(bearing) * abs(la),
-      bearing_2_la  = bearing^2 * abs(la),
-      bearing_la_2  = abs(bearing) * la^2,
+      bearing = bearing, bearing_2 = bearing^2, bearing_3 = bearing^3, bearing_4 = bearing^4,
+      bearing_abs = abs(bearing), bearing_abs_2 = abs(bearing)^2, bearing_abs_3 = abs(bearing)^3,
+      bearing_ev    = abs(bearing) * ev,     bearing_2_ev  = bearing^2 * ev,
+      bearing_ev_2  = abs(bearing) * ev^2,   bearing_3_ev  = abs(bearing)^3 * ev,
+      bearing_ev_3  = abs(bearing) * ev^3,   bearing_la    = abs(bearing) * abs(la),
+      bearing_2_la  = bearing^2 * abs(la),   bearing_la_2  = abs(bearing) * la^2,
       bearing_ev_la   = abs(bearing) * ev * abs(la) / 1e3,
       bearing_2_ev_la = bearing^2 * ev * abs(la) / 1e4,
       bearing_ev_2_la = abs(bearing) * ev^2 * abs(la) / 1e5,
-      fd_x  = sin(bearing * pi / 180),
-      fd_y  = cos(bearing * pi / 180),
-      fd_x2 = sin(bearing * pi / 180)^2,
-      fd_y2 = cos(bearing * pi / 180)^2,
+      fd_x = sin(bearing * pi / 180), fd_y = cos(bearing * pi / 180),
+      fd_x2 = sin(bearing * pi / 180)^2, fd_y2 = cos(bearing * pi / 180)^2,
       center_bonus = (30 - pmin(abs(bearing), 30)) / 30,
       gap_penalty  = pmax(0, abs(bearing) - 20) / 25,
       pull_penalty = pmax(0, abs(bearing) - 40) / 20
@@ -147,36 +150,31 @@ engineer_features <- function(df) {
       sweet_spot_score = 1 / (1 + sqrt((ev - 100)^2 + (la - 25)^2)),
       opt_angle_diff   = abs(la - 25),
       angle_efficiency = cos(la_rad) * ev / 100,
-      ev_pct           = rank(ev) / n,
-      la_pct           = rank(la) / n,
-      la_sin = sin(la_rad), la_cos = cos(la_rad), la_tan = tan(la_rad),
-      ev_sin = ev * sin(la_rad), ev_cos = ev * cos(la_rad)
+      ev_pct  = rank(ev) / n, la_pct = rank(la) / n,
+      la_sin  = sin(la_rad),  la_cos = cos(la_rad), la_tan = tan(la_rad),
+      ev_sin  = ev * sin(la_rad), ev_cos = ev * cos(la_rad)
     ),
     data.frame(
-      ev_elite  = as.numeric(ev >= 100),
-      ev_hard   = as.numeric(ev >= 95 & ev < 100),
-      ev_medium = as.numeric(ev >= 80 & ev < 95),
-      ev_soft   = as.numeric(ev < 80),
-      la_popup  = as.numeric(la > 50),
-      la_fly    = as.numeric(la > 25 & la <= 50),
-      la_ld     = as.numeric(la >= 10 & la <= 25),
-      la_gb     = as.numeric(la < 10),
+      ev_elite  = as.numeric(ev >= 100), ev_hard   = as.numeric(ev >= 95 & ev < 100),
+      ev_medium = as.numeric(ev >= 80 & ev < 95),  ev_soft   = as.numeric(ev < 80),
+      la_popup  = as.numeric(la > 50),   la_fly    = as.numeric(la > 25 & la <= 50),
+      la_ld     = as.numeric(la >= 10 & la <= 25), la_gb     = as.numeric(la < 10),
       barrel    = as.numeric(ev >= 98 & la >= 8  & la <= 32),
       solid     = as.numeric(ev >= 90 & la >= 8  & la <= 40),
       weak      = as.numeric(ev < 70 | abs(la) > 45),
-      hr_z1     = as.numeric(ev >= 95  & la >= 20 & la <= 40),
-      hr_z2     = as.numeric(ev >= 100 & la >= 15 & la <= 45),
-      hr_z3     = as.numeric(ev >= 105 & la >= 10),
-      hr_z4     = as.numeric(ev >= 98  & la >= 25 & la <= 35),
-      hr_z5     = as.numeric(ev >= 92  & la >= 28 & la <= 32),
-      dbl_z1    = as.numeric(abs(bearing) > 20  & ev >= 80),
-      dbl_z2    = as.numeric(la >= 5  & la <= 22 & ev >= 85),
-      dbl_z3    = as.numeric(ev >= 90 & la >= 8  & la <= 25),
-      sgl_z1    = as.numeric(la >= 0  & la <= 25 & ev >= 70 & ev < 95),
-      sgl_z2    = as.numeric(ev >= 75 & la >= -5 & la <= 30),
-      barrel_p  = as.numeric(ev >= 100 & la >= 10 & la <= 30),
-      elite_c   = as.numeric(ev >= 105 & la >= 15 & la <= 35),
-      power_z   = as.numeric(ev >= 98  & la >= 22 & la <= 38)
+      hr_z1 = as.numeric(ev >= 95  & la >= 20 & la <= 40),
+      hr_z2 = as.numeric(ev >= 100 & la >= 15 & la <= 45),
+      hr_z3 = as.numeric(ev >= 105 & la >= 10),
+      hr_z4 = as.numeric(ev >= 98  & la >= 25 & la <= 35),
+      hr_z5 = as.numeric(ev >= 92  & la >= 28 & la <= 32),
+      dbl_z1 = as.numeric(abs(bearing) > 20  & ev >= 80),
+      dbl_z2 = as.numeric(la >= 5  & la <= 22 & ev >= 85),
+      dbl_z3 = as.numeric(ev >= 90 & la >= 8  & la <= 25),
+      sgl_z1 = as.numeric(la >= 0  & la <= 25 & ev >= 70 & ev < 95),
+      sgl_z2 = as.numeric(ev >= 75 & la >= -5 & la <= 30),
+      barrel_p = as.numeric(ev >= 100 & la >= 10 & la <= 30),
+      elite_c  = as.numeric(ev >= 105 & la >= 15 & la <= 35),
+      power_z  = as.numeric(ev >= 98  & la >= 22 & la <= 38)
     ),
     data.frame(
       ev_la_bearing     = ev * la * abs(bearing) / 1e3,
@@ -193,25 +191,25 @@ engineer_features <- function(df) {
       launch_efficiency = ev  * pmax(0, 30 - abs(la - 20)) / 1e3,
       bearing_efficiency= ev  * pmax(0, 35 - abs(bearing)) / 1e3,
       sweet_gradient    = exp(-((ev - 100)^2 / 100 + (la - 25)^2 / 100)),
-      ev_z              = as.numeric(scale(ev)),
-      la_z              = as.numeric(scale(la))
+      ev_z = as.numeric(scale(ev)), la_z = as.numeric(scale(la))
     )
   )
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TRAIN
+# PHASE 4: TRAIN ON HISTORICAL, SCORE 2026
 # ─────────────────────────────────────────────────────────────────────────────
 
-actual_woba <- unname(WOBA_WEIGHTS[df$outcome_clean])
-features    <- engineer_features(df)
+train_woba    <- unname(WOBA_WEIGHTS[train_df$outcome_clean])
+train_features <- engineer_features(train_df)
 
 set.seed(2426)
-tr_idx <- createDataPartition(df$outcome_clean, p = 0.8, list = FALSE)
+tr_idx <- createDataPartition(train_df$outcome_clean, p = 0.8, list = FALSE)
 
-dtrain <- xgb.DMatrix(data = as.matrix(features[tr_idx, ]),  label = actual_woba[tr_idx])
-dval   <- xgb.DMatrix(data = as.matrix(features[-tr_idx, ]), label = actual_woba[-tr_idx])
+dtrain <- xgb.DMatrix(data = as.matrix(train_features[tr_idx, ]),  label = train_woba[tr_idx])
+dval   <- xgb.DMatrix(data = as.matrix(train_features[-tr_idx, ]), label = train_woba[-tr_idx])
 
+cat("\nTraining XGBoost...\n")
 model <- xgb.train(
   params = list(
     objective        = "reg:squarederror",
@@ -232,27 +230,32 @@ model <- xgb.train(
 )
 
 val_pred <- predict(model, dval)
-cat(sprintf("\nVal RMSE : %.4f\n", sqrt(mean((val_pred - actual_woba[-tr_idx])^2))))
-cat(sprintf("Baseline : %.4f\n",  sd(actual_woba[-tr_idx])))
+cat(sprintf("\nVal RMSE : %.4f\n", sqrt(mean((val_pred - train_woba[-tr_idx])^2))))
+cat(sprintf("Baseline : %.4f\n",  sd(train_woba[-tr_idx])))
+
+saveRDS(model, "xrv_model.rds")
+cat("Saved xrv_model.rds\n")
+
+# Score 2026
+score_features     <- engineer_features(score_df)
+dscore             <- xgb.DMatrix(data = as.matrix(score_features))
+score_df$xwoba     <- round(predict(model, dscore), 4)
+score_df$xRV       <- round(score_df$xwoba - mean(score_df$xwoba), 4)
+
+cat(sprintf("\n2026 BIP scored: %d | mean xwOBA: %.3f\n",
+            nrow(score_df), mean(score_df$xwoba)))
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SCORE
+# PHASE 5: AGGREGATE
 # ─────────────────────────────────────────────────────────────────────────────
 
-dmat     <- xgb.DMatrix(data = as.matrix(features))
-df$xwoba <- round(predict(model, dmat), 4)
-df$xRV   <- round(df$xwoba - mean(df$xwoba), 4)
-
-# ─────────────────────────────────────────────────────────────────────────────
-# OUTPUT — per batter
-# ─────────────────────────────────────────────────────────────────────────────
-
-batter_xrv <- df %>%
-  group_by(Batter, BatterTeam) %>%
+# ── 5a. Overall ──────────────────────────────────────────────────────────────
+batter_xrv_overall <- score_df %>%
+  group_by(Batter, BatterTeam, BatterSide) %>%
   summarise(
     n_bip       = n(),
     xwoba       = round(mean(xwoba), 3),
-    xRV         = round(mean(xRV), 4),
+    xRV         = round(mean(xRV),   4),
     actual_woba = round(mean(unname(WOBA_WEIGHTS[outcome_clean])), 3),
     avg_ev      = round(mean(ExitSpeed), 1),
     avg_la      = round(mean(Angle), 1),
@@ -262,8 +265,90 @@ batter_xrv <- df %>%
   ) %>%
   arrange(desc(xwoba))
 
-print(batter_xrv)
+# ── 5b. By pitch type (with Bayesian shrinkage) ──────────────────────────────
+league_avg_by_pt <- score_df %>%
+  group_by(TaggedPitchType) %>%
+  summarise(league_xwoba_pt = mean(xwoba), .groups = "drop")
 
-saveRDS(model,      "xrv_model.rds")
-saveRDS(batter_xrv, "batter_xrv_overall.rds")
-write_csv(batter_xrv, "batter_xrv_overall.csv")
+batter_xrv_by_pitch <- score_df %>%
+  group_by(Batter, BatterTeam, BatterSide, TaggedPitchType) %>%
+  summarise(
+    n_bip  = n(),
+    xwoba  = round(mean(xwoba), 3),
+    xRV    = round(mean(xRV),   4),
+    avg_ev = round(mean(ExitSpeed), 1),
+    avg_la = round(mean(Angle), 1),
+    .groups = "drop"
+  ) %>%
+  left_join(league_avg_by_pt, by = "TaggedPitchType") %>%
+  mutate(
+    shrunk_xwoba = round(
+      (n_bip * xwoba + 10 * league_xwoba_pt) / (n_bip + 10), 3
+    )
+  )
+
+# ── 5c. Rolling xRV (last 15 PAs) ────────────────────────────────────────────
+pa_level <- score_df %>%
+  arrange(Batter, Date, Inning, PAofInning) %>%
+  group_by(Batter, BatterTeam, Date, Inning, PAofInning) %>%
+  summarise(xwoba_pa = mean(xwoba), xRV_pa = mean(xRV), .groups = "drop") %>%
+  group_by(Batter, BatterTeam) %>%
+  arrange(Date, Inning, PAofInning, .by_group = TRUE) %>%
+  mutate(
+    pa_index      = row_number(),
+    rolling_xwoba = rollmeanr(xwoba_pa, k = ROLLING_WINDOW_PA, fill = NA, na.rm = TRUE),
+    rolling_xRV   = rollmeanr(xRV_pa,   k = ROLLING_WINDOW_PA, fill = NA, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+batter_xrv_rolling <- pa_level %>%
+  group_by(Batter, BatterTeam) %>%
+  filter(!is.na(rolling_xwoba)) %>%
+  slice_max(pa_index, n = 1) %>%
+  select(Batter, BatterTeam, pa_index, rolling_xwoba, rolling_xRV) %>%
+  ungroup()
+
+# ── 5d. Batted ball profile ───────────────────────────────────────────────────
+batter_batted_ball <- score_df %>%
+  group_by(Batter, BatterTeam, BatterSide) %>%
+  summarise(
+    n_bip      = n(),
+    gb_pct     = round(mean(Angle < 10), 3),
+    ld_pct     = round(mean(Angle >= 10 & Angle <= 25), 3),
+    fb_pct     = round(mean(Angle > 25 & Angle <= 50), 3),
+    popup_pct  = round(mean(Angle > 50), 3),
+    hard_pct   = round(mean(ExitSpeed >= 95), 3),
+    barrel_pct = round(mean(ExitSpeed >= 98 & Angle >= 8 & Angle <= 32), 3),
+    avg_ev     = round(mean(ExitSpeed), 1),
+    avg_la     = round(mean(Angle), 1),
+    pull_pct   = round(mean(
+      (BatterSide == "Right" & Bearing < 0) |
+      (BatterSide == "Left"  & Bearing > 0)), 3),
+    oppo_pct   = round(mean(
+      (BatterSide == "Right" & Bearing > 15) |
+      (BatterSide == "Left"  & Bearing < -15)), 3),
+    .groups = "drop"
+  )
+
+# ── 5e. Save ──────────────────────────────────────────────────────────────────
+saveRDS(batter_xrv_overall,  "batter_xrv_overall.rds")
+saveRDS(batter_xrv_by_pitch, "batter_xrv_by_pitch.rds")
+saveRDS(batter_xrv_rolling,  "batter_xrv_rolling.rds")
+saveRDS(batter_batted_ball,  "batter_batted_ball.rds")
+saveRDS(pa_level,            "pa_level_2026.rds")
+saveRDS(score_df,            "necbl_clean_2026.rds")
+
+write_csv(batter_xrv_overall, "batter_xrv_overall.csv")
+
+cat("\n=== PIPELINE COMPLETE ===\n")
+cat("Outputs:\n")
+cat("  xrv_model.rds\n")
+cat("  batter_xrv_overall.rds / .csv\n")
+cat("  batter_xrv_by_pitch.rds\n")
+cat("  batter_xrv_rolling.rds\n")
+cat("  batter_batted_ball.rds\n")
+cat("  pa_level_2026.rds\n")
+cat("  necbl_clean_2026.rds\n")
+
+cat("\nTop 10 batters by xwOBA (2026):\n")
+print(head(batter_xrv_overall, 10))
